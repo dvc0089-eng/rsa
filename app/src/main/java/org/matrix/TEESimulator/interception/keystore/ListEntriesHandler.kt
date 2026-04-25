@@ -27,9 +27,44 @@ object ListEntriesHandler {
         val domain: Int,
         val namespace: Long,
         val startPastAlias: String?,
+        val cachedAtNanos: Long = System.nanoTime(),
     )
 
     private val pendingParams = ConcurrentHashMap<Long, ListEntriesParams>()
+
+    // Best-effort upper bound on how long a cached entry can live before we assume
+    // the matching post-transact will never run (e.g. the original transaction failed
+    // with an exception and the post hook bailed out early). Without this sweep,
+    // every aborted listEntries call would leak a ListEntriesParams forever.
+    private const val PENDING_TTL_NANOS = 30_000_000_000L // 30 s
+
+    /**
+     * Drops the cached parameters for a transaction that will never reach the post hook
+     * (because the call returned an exception or was otherwise aborted). Safe to call
+     * even if no entry exists — it is a no-op in that case.
+     */
+    fun discardParameters(txId: Long) {
+        if (pendingParams.remove(txId) != null) {
+            SystemLogger.debug("[TX_ID: $txId] Discarded cached listEntries params.")
+        }
+    }
+
+    /** Removes any entries older than [PENDING_TTL_NANOS] to bound long-term growth. */
+    private fun evictStaleEntries() {
+        val now = System.nanoTime()
+        val iterator = pendingParams.entries.iterator()
+        var evicted = 0
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            if (now - entry.value.cachedAtNanos > PENDING_TTL_NANOS) {
+                iterator.remove()
+                evicted++
+            }
+        }
+        if (evicted > 0) {
+            SystemLogger.warning("Evicted $evicted stale listEntries cache entries (likely failed transactions).")
+        }
+    }
 
     // Based on AOSP function `estimate_safe_amount_to_return` in utils.rs.
     private fun estimateSafeAmountToReturn(
@@ -66,6 +101,9 @@ object ListEntriesHandler {
         val domain = data.readInt()
         val namespace = data.readLong()
         val startPastAlias = if (isBatchMode) data.readString() else null
+
+        // Opportunistic GC of entries left behind by aborted calls.
+        evictStaleEntries()
 
         // List entries is only supported for Domain::APP and Domain::SELINUX.
         // See AOSP function `get_key_descriptor_for_lookup` in service.rs.

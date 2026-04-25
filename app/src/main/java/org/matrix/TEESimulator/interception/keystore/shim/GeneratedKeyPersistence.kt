@@ -125,20 +125,39 @@ object GeneratedKeyPersistence {
     }
 
     fun delete(keyId: KeyIdentifier) {
-        runCatching {
-            val file = File(PERSISTENCE_DIR, keyFileName(keyId.uid, keyId.alias))
-            if (file.exists()) {
-                if (file.delete()) {
-                    fileLocks.remove(keyFileName(keyId.uid, keyId.alias))
-                    SystemLogger.debug("Deleted persisted key: $keyId")
+        val filename = keyFileName(keyId.uid, keyId.alias)
+        // Acquire the same per-file lock save() uses. Without this, a concurrent
+        // save() could rename its tmp file into place AFTER we deleted the target,
+        // leaving a stale "deleted" key on disk.
+        val lock = getLockForKey(filename)
+        lock.lock()
+        try {
+            runCatching {
+                val file = File(PERSISTENCE_DIR, filename)
+                // Also clean up any orphan tmp file from a save() that crashed
+                // partway through and never completed its rename.
+                val tmp = File(PERSISTENCE_DIR, "$filename.tmp")
+                if (tmp.exists()) tmp.delete()
+
+                if (file.exists()) {
+                    if (file.delete()) {
+                        SystemLogger.debug("Deleted persisted key: $keyId")
+                    } else {
+                        SystemLogger.warning("Failed to delete persisted key file: ${file.name}")
+                    }
                 } else {
-                    SystemLogger.warning("Failed to delete persisted key file: ${file.name}")
+                    SystemLogger.debug("No persisted file to delete for: $keyId")
                 }
-            } else {
-                SystemLogger.debug("No persisted file to delete for: $keyId")
+            }.onFailure { e ->
+                SystemLogger.error("Failed to delete persisted key $keyId", e)
             }
-        }.onFailure { e ->
-            SystemLogger.error("Failed to delete persisted key $keyId", e)
+        } finally {
+            lock.unlock()
+            // Note: we deliberately do NOT remove the lock from `fileLocks` here.
+            // If we did, a save() that arrives between this delete() and a future
+            // delete() for the same key would compute a brand-new ReentrantLock
+            // and bypass any in-flight save still holding the old one. Leaking a
+            // bare ReentrantLock per unique key is cheap; correctness is not.
         }
     }
 
@@ -156,10 +175,29 @@ object GeneratedKeyPersistence {
             var count = 0
             files.forEach { file ->
                 if (file.name.endsWith(".bin") || file.name.endsWith(".tmp")) {
-                    if (file.delete()) count++
+                    // Each .bin file is named after its keyId hash, which is also the
+                    // key into fileLocks. Lock the matching entry (if any) so we can't
+                    // delete the file while a save() is mid-rename. .tmp leftovers are
+                    // safe to remove unconditionally.
+                    if (file.name.endsWith(".bin")) {
+                        val lock = fileLocks[file.name]
+                        if (lock != null) {
+                            lock.lock()
+                            try {
+                                if (file.delete()) count++
+                            } finally {
+                                lock.unlock()
+                            }
+                        } else {
+                            if (file.delete()) count++
+                        }
+                    } else {
+                        if (file.delete()) count++
+                    }
                 }
             }
-            fileLocks.clear()
+            // Same reasoning as delete(): keep the lock map. Holders of a lock
+            // entry must remain reachable until they finish.
             SystemLogger.info("Deleted $count persisted key files")
         }.onFailure { e ->
             SystemLogger.error("Failed to delete all persisted keys", e)

@@ -31,8 +31,15 @@ abstract class AbstractKeystoreInterceptor : BinderInterceptor() {
     /** The original IBinder for the Keystore service. */
     protected lateinit var keystoreService: IBinder
     private var injectionAttempted = false
-    private var retryCount = 0
+    // Counts attempts that fail because the system service itself isn't published yet.
+    // This is a recoverable, expected condition during early boot.
+    private var serviceWaitCount = 0
+    // Counts attempts that fail because the injected native backdoor isn't responding.
+    // This indicates a real problem (failed injection, crashed target) — bounded to maxRetries.
+    private var backdoorRetryCount = 0
     private val maxRetries = 5
+    // Limit on the service-wait phase. Generous because we may be racing system_server boot.
+    private val maxServiceWaitAttempts = 60
 
     /**
      * Attempts to initialize the interceptor for the target Keystore service.
@@ -48,19 +55,28 @@ abstract class AbstractKeystoreInterceptor : BinderInterceptor() {
      */
     fun tryRunKeystoreInterceptor(): Boolean {
         SystemLogger.info(
-            "Initializing interceptor for '$serviceName' (attempt ${retryCount + 1})..."
+            "Initializing interceptor for '$serviceName' (waitAttempts=$serviceWaitCount, backdoorAttempts=$backdoorRetryCount)..."
         )
 
         val service = ServiceManager.getService(serviceName)
         if (service == null) {
             SystemLogger.warning("Service '$serviceName' not found. Will retry.")
-            retryCount++
+            serviceWaitCount++
+            if (serviceWaitCount >= maxServiceWaitAttempts) {
+                SystemLogger.error(
+                    "Service '$serviceName' never appeared after $maxServiceWaitAttempts attempts. Exiting."
+                )
+                exitProcess(1)
+            }
             return false
         }
 
         val backdoor = getBackdoor(service)
         return if (backdoor != null) {
             setupInterceptor(service, backdoor)
+            // Reset counters so a future death/retry cycle starts fresh.
+            serviceWaitCount = 0
+            backdoorRetryCount = 0
             true // Success
         } else {
             handleMissingBackdoor()
@@ -91,8 +107,8 @@ abstract class AbstractKeystoreInterceptor : BinderInterceptor() {
             injectionAttempted = true
         }
 
-        retryCount++
-        if (retryCount >= maxRetries) {
+        backdoorRetryCount++
+        if (backdoorRetryCount >= maxRetries) {
             SystemLogger.error(
                 "Failed to find backdoor after $maxRetries retries. The service may have crashed or injection failed. Exiting."
             )

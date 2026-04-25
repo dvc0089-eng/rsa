@@ -11,6 +11,11 @@ android {
 
     buildTypes { release { isMinifyEnabled = false } }
 
+    // Compile the Tencent SOTER ISoterService.aidl + parcelable declarations
+    // into stub classes that the app module can call against. The actual
+    // Parcelable implementations live in stub/src/main/java/com/tencent/soter/soterserver/.
+    buildFeatures { aidl = true }
+
     lint { abortOnError = true }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_21

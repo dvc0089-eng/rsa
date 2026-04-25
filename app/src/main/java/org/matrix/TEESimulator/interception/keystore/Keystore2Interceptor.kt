@@ -256,8 +256,15 @@ object Keystore2Interceptor : AbstractKeystoreInterceptor() {
         reply: Parcel?,
         resultCode: Int,
     ): TransactionResult {
-        if (target != keystoreService || reply == null || InterceptorUtils.hasException(reply))
+        if (target != keystoreService || reply == null || InterceptorUtils.hasException(reply)) {
+            // The transaction failed or was rejected before we could merge results.
+            // For listEntries / listEntriesBatched, drop any params we cached in the
+            // pre-hook so they don't leak. (No-op for other codes.)
+            if (code == LIST_ENTRIES_TRANSACTION || code == LIST_ENTRIES_BATCHED_TRANSACTION) {
+                ListEntriesHandler.discardParameters(txId)
+            }
             return TransactionResult.SkipTransaction
+        }
 
         if (code == GET_NUMBER_OF_ENTRIES_TRANSACTION) {
             logTransaction(txId, "post-${transactionNames[code]!!}", callingUid, callingPid)
@@ -336,12 +343,12 @@ object Keystore2Interceptor : AbstractKeystoreInterceptor() {
                         }
                         SystemLogger.trace { "[TRACE-$txId] getKeyEntry $keyId: imported, SERVING RETAINED CHAIN (detection vector!)" }
                         SystemLogger.info("[TX_ID: $txId] Imported key overwrote attested alias, serving retained chain for $keyId")
-                        CertificateHelper.updateCertificateChain(response.metadata, retainedChain).getOrThrow()
-                        response.metadata.authorizations =
-                            InterceptorUtils.patchAuthorizations(
-                                response.metadata.authorizations,
+                        CertificateHelper.updateCertificateChain(
                                 callingUid,
+                                response.metadata,
+                                retainedChain,
                             )
+                            .getOrThrow()
                         return InterceptorUtils.createTypedObjectReply(response)
                     }
 
@@ -365,15 +372,11 @@ object Keystore2Interceptor : AbstractKeystoreInterceptor() {
                             ) ?: throw Exception("Failed to create overriding attest key pair.")
 
                         CertificateHelper.updateCertificateChain(
+                                callingUid,
                                 response.metadata,
                                 keyData.second.toTypedArray(),
                             )
                             .getOrThrow()
-                        response.metadata.authorizations =
-                            InterceptorUtils.patchAuthorizations(
-                                response.metadata.authorizations,
-                                callingUid,
-                            )
 
                         val newNspace = SecureRandom().nextLong()
                         response.metadata.key?.let { it.nspace = newNspace }
@@ -430,13 +433,12 @@ object Keystore2Interceptor : AbstractKeystoreInterceptor() {
                         KeyMintSecurityLevelInterceptor.patchedChains[keyId] = finalChain
                     }
 
-                    CertificateHelper.updateCertificateChain(response.metadata, finalChain)
-                        .getOrThrow()
-                    response.metadata.authorizations =
-                        InterceptorUtils.patchAuthorizations(
-                            response.metadata.authorizations,
+                    CertificateHelper.updateCertificateChain(
                             callingUid,
+                            response.metadata,
+                            finalChain,
                         )
+                        .getOrThrow()
 
                     return InterceptorUtils.createTypedObjectReply(response)
                 }
