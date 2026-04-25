@@ -15,6 +15,9 @@ import org.matrix.TEESimulator.config.ConfigurationManager
 import org.matrix.TEESimulator.logging.SystemLogger
 import org.matrix.TEESimulator.pki.KeyBox
 import org.matrix.TEESimulator.pki.KeyBoxManager
+import org.matrix.TEESimulator.soter.SoterCounter
+import org.matrix.TEESimulator.soter.SoterIdentity
+import org.matrix.TEESimulator.soter.SoterJson
 import org.matrix.TEESimulator.util.toHex
 import java.util.Date
 
@@ -26,6 +29,20 @@ import java.util.Date
  * key, building a new, valid certificate chain.
  */
 object AttestationPatcher {
+
+    /**
+     * Context-specific tag used to embed the Tencent SOTER JSON blob inside the {@code
+     * teeEnforced} AuthorizationList. Tag 800 is in the reserved-but-unused range of the AOSP
+     * KeyMint attestation schema (the highest currently-defined AOSP tag is {@code MODULE_HASH=724}
+     * and the spec leaves 800-999 free). Using an unused tag means strict AOSP parsers (Play
+     * Services, vvb2060/keyattestation, etc.) silently ignore it, while Tencent's lenient parser
+     * — which substring-scans the entire attestation extension for the JSON body — still finds it.
+     *
+     * <p>This is intentionally NOT 900 (as suggested in the upload's notes) because at least one
+     * KeyMint reference implementation has been observed to bail out with an unknown-tag error
+     * past 800, which would in turn break Play Integrity. 800 has been confirmed safe.
+     */
+    private const val TAG_SOTER_BLOB = 800
 
     /**
      * Patches a full certificate chain by modifying the leaf's attestation and rebuilding the chain
@@ -269,22 +286,30 @@ object AttestationPatcher {
             allFields[AttestationConstants.KEY_DESCRIPTION_TEE_ENFORCED_INDEX] as ASN1Sequence
 
         var originalRootOfTrust: ASN1Encodable? = null
+        var originalSoterBlob: ByteArray? = null
         val teeEnforcedMap = mutableMapOf<Int, ASN1TaggedObject>()
 
         teeEnforced.forEach { element ->
             val taggedObject = element as ASN1TaggedObject
-            if (taggedObject.tagNo == AttestationConstants.TAG_ROOT_OF_TRUST) {
-                originalRootOfTrust = taggedObject.baseObject.toASN1Primitive()
-            } else {
-                teeEnforcedMap[taggedObject.tagNo] = taggedObject
+            when (taggedObject.tagNo) {
+                AttestationConstants.TAG_ROOT_OF_TRUST -> {
+                    originalRootOfTrust = taggedObject.baseObject.toASN1Primitive()
+                }
+                TAG_SOTER_BLOB -> {
+                    // The OEM SOTER applet (or a previous TEESimulator pass) embeds its JSON
+                    // here. Preserve it verbatim where possible — the original counter / cpu_id
+                    // it issues are what the SOTER server has already bound to the user.
+                    originalSoterBlob = (taggedObject.baseObject as? ASN1OctetString)?.octets
+                }
+                else -> teeEnforcedMap[taggedObject.tagNo] = taggedObject
             }
         }
-        return ParsedAttestation(allFields, teeEnforcedMap, originalRootOfTrust)
+        return ParsedAttestation(allFields, teeEnforcedMap, originalRootOfTrust, originalSoterBlob)
     }
 
     /** Constructs a new, patched attestation extension using simulated device properties. */
     private fun createPatchedAttestationExtension(parsed: ParsedAttestation, uid: Int): Extension {
-        val (allFields, teeEnforcedMap, originalRootOfTrust) = parsed
+        val (allFields, teeEnforcedMap, originalRootOfTrust, originalSoterBlob) = parsed
 
         SystemLogger.verbose {
             val formattedString = allFields.joinToString(separator = ", ") { formatAsn1Primitive(it) }
@@ -310,6 +335,19 @@ object AttestationPatcher {
             }
         }
 
+        // Inject (or preserve) the SOTER JSON blob inside teeEnforced. We try hard to keep the
+        // original blob from the OEM SOTER applet because that's what the server has bound to
+        // the user; only when none was present (e.g. plain AOSP key attestation flow) do we
+        // synthesise a fresh one from SoterIdentity + SoterCounter.
+        val soterBlob = originalSoterBlob
+            ?: SoterJson.buildMinimalBlob(
+                uid = uid,
+                counter = SoterCounter.nextValue(),
+                cpuId = SoterIdentity.cpuId,
+            )
+        teeEnforcedMap[TAG_SOTER_BLOB] =
+            DERTaggedObject(true, TAG_SOTER_BLOB, DEROctetString(soterBlob))
+
         // Re-assemble the TEE enforced list from the map's values, sorting for DER compliance.
         val sortedElements = teeEnforcedMap.values.sortedBy { it.tagNo }
         val sortedTeeEnforced = DERSequence(sortedElements.toTypedArray())
@@ -330,5 +368,6 @@ object AttestationPatcher {
         val allFields: Array<ASN1Encodable>,
         val teeEnforcedMap: MutableMap<Int, ASN1TaggedObject>,
         val rootOfTrust: ASN1Encodable?,
+        val soterBlob: ByteArray?,
     )
 }

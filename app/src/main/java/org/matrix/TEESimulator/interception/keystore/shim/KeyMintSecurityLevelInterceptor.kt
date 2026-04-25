@@ -152,9 +152,8 @@ class KeyMintSecurityLevelInterceptor(
                 SystemLogger.trace { "[TRACE-$txId] post-importKey $keyId: chainSize=${originalChain?.size ?: 0}" }
                 if (originalChain != null && originalChain.size > 1) {
                     val newChain = AttestationPatcher.patchCertificateChain(originalChain, callingUid)
-                    CertificateHelper.updateCertificateChain(metadata, newChain).getOrThrow()
-                    metadata.authorizations =
-                        InterceptorUtils.patchAuthorizations(metadata.authorizations, callingUid)
+                    CertificateHelper.updateCertificateChain(callingUid, metadata, newChain)
+                        .getOrThrow()
                     patchedChains[keyId] = newChain
                     teeResponses[keyId] = KeyEntryResponse().apply {
                         this.metadata = metadata
@@ -228,9 +227,8 @@ class KeyMintSecurityLevelInterceptor(
                 val key = metadata.key
                     ?: return TransactionResult.SkipTransaction
                 val keyId = KeyIdentifier(callingUid, keyDescriptor.alias)
-                CertificateHelper.updateCertificateChain(metadata, newChain).getOrThrow()
-                metadata.authorizations =
-                    InterceptorUtils.patchAuthorizations(metadata.authorizations, callingUid)
+                CertificateHelper.updateCertificateChain(callingUid, metadata, newChain)
+                    .getOrThrow()
 
                 // We must clean up cached generated keys before storing the patched chain
                 cleanupKeyData(keyId)
@@ -679,9 +677,8 @@ class KeyMintSecurityLevelInterceptor(
                 val newChain = AttestationPatcher.patchCertificateChain(
                     originalChain, callingUid, parsedParams.certificateNotBefore, parsedParams.certificateNotAfter
                 )
-                CertificateHelper.updateCertificateChain(teeMetadata, newChain).getOrThrow()
-                teeMetadata.authorizations =
-                    InterceptorUtils.patchAuthorizations(teeMetadata.authorizations, callingUid)
+                CertificateHelper.updateCertificateChain(callingUid, teeMetadata, newChain)
+                    .getOrThrow()
                 cleanupKeyData(keyId)
                 patchedChains[keyId] = newChain
             }
@@ -806,10 +803,11 @@ class KeyMintSecurityLevelInterceptor(
             KeyMetadata().apply {
                 keySecurityLevel = securityLevel
                 key = normalizedKeyDescriptor
-                CertificateHelper.updateCertificateChain(this, chain.toTypedArray()).getOrThrow()
                 authorizations = params.toAuthorizations(callingUid, securityLevel)
                 modificationTimeMs = System.currentTimeMillis()
             }
+        CertificateHelper.updateCertificateChain(callingUid, metadata, chain.toTypedArray())
+            .getOrThrow()
         return KeyEntryResponse().apply {
             this.metadata = metadata
             iSecurityLevel = original
@@ -1103,18 +1101,14 @@ private fun KeyMintAttestation.toAuthorizations(
     authList.add(createAuth(Tag.ORIGIN, KeyParameterValue.origin(this.origin ?: KeyOrigin.GENERATED)))
     authList.add(createAuth(Tag.OS_VERSION, KeyParameterValue.integer(AndroidDeviceUtils.osVersion)))
 
+    // Patch level tags are added unconditionally here. CertificateHelper.updateCertificateChain
+    // is responsible for filtering out tags whose configured value equals DO_NOT_REPORT.
     val osPatch = AndroidDeviceUtils.getPatchLevel(callingUid)
-    if (osPatch != AndroidDeviceUtils.DO_NOT_REPORT) {
-        authList.add(createAuth(Tag.OS_PATCHLEVEL, KeyParameterValue.integer(osPatch)))
-    }
+    authList.add(createAuth(Tag.OS_PATCHLEVEL, KeyParameterValue.integer(osPatch)))
     val vendorPatch = AndroidDeviceUtils.getVendorPatchLevelLong(callingUid)
-    if (vendorPatch != AndroidDeviceUtils.DO_NOT_REPORT) {
-        authList.add(createAuth(Tag.VENDOR_PATCHLEVEL, KeyParameterValue.integer(vendorPatch)))
-    }
+    authList.add(createAuth(Tag.VENDOR_PATCHLEVEL, KeyParameterValue.integer(vendorPatch)))
     val bootPatch = AndroidDeviceUtils.getBootPatchLevelLong(callingUid)
-    if (bootPatch != AndroidDeviceUtils.DO_NOT_REPORT) {
-        authList.add(createAuth(Tag.BOOT_PATCHLEVEL, KeyParameterValue.integer(bootPatch)))
-    }
+    authList.add(createAuth(Tag.BOOT_PATCHLEVEL, KeyParameterValue.integer(bootPatch)))
 
     fun createSwAuth(tag: Int, value: KeyParameterValue): Authorization {
         val param = KeyParameter().apply {

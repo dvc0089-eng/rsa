@@ -123,6 +123,14 @@ object KeyBoxManager {
         val currentCertificatePems = mutableListOf<String>()
         var isInsidePrivateKeyTag = false
         var isInsideCertificateTag = false
+        // XmlPullParser is allowed to deliver the contents of a single text node as
+        // multiple TEXT events (e.g. across internal buffer boundaries or around
+        // entity references). Accumulate them and only commit the assembled string
+        // when the surrounding element ends — otherwise a fragmented PEM block
+        // would either be truncated (for PrivateKey, last chunk wins) or split
+        // into N bogus "certificates" (for Certificate, each chunk added).
+        val privateKeyBuf = StringBuilder()
+        val certificateBuf = StringBuilder()
 
         var eventType = parser.eventType
         while (eventType != XmlPullParser.END_DOCUMENT) {
@@ -135,27 +143,41 @@ object KeyBoxManager {
                             currentPrivateKeyPem = null
                             currentCertificatePems.clear()
                         }
-                        "PrivateKey" -> isInsidePrivateKeyTag = true
-                        "Certificate" -> isInsideCertificateTag = true
+                        "PrivateKey" -> {
+                            isInsidePrivateKeyTag = true
+                            privateKeyBuf.setLength(0)
+                        }
+                        "Certificate" -> {
+                            isInsideCertificateTag = true
+                            certificateBuf.setLength(0)
+                        }
                     }
                 }
 
                 XmlPullParser.TEXT -> {
-                    // If we find text content, we check our state to see where it belongs.
-                    if (parser.isWhitespace) {
-                        eventType = parser.next()
-                        continue
-                    }
+                    // Inside a PrivateKey/Certificate element we must keep ALL text
+                    // including whitespace — fragmentation happens precisely at line
+                    // boundaries, where each fragment except the last starts/ends with
+                    // whitespace. If we drop the whitespace fragments we still corrupt
+                    // the PEM body.
                     when {
-                        isInsidePrivateKeyTag -> currentPrivateKeyPem = parser.text
-                        isInsideCertificateTag -> currentCertificatePems.add(parser.text)
+                        isInsidePrivateKeyTag -> privateKeyBuf.append(parser.text)
+                        isInsideCertificateTag -> certificateBuf.append(parser.text)
                     }
                 }
 
                 XmlPullParser.END_TAG -> {
                     when (parser.name) {
-                        "PrivateKey" -> isInsidePrivateKeyTag = false
-                        "Certificate" -> isInsideCertificateTag = false
+                        "PrivateKey" -> {
+                            isInsidePrivateKeyTag = false
+                            currentPrivateKeyPem = privateKeyBuf.toString()
+                            privateKeyBuf.setLength(0)
+                        }
+                        "Certificate" -> {
+                            isInsideCertificateTag = false
+                            currentCertificatePems.add(certificateBuf.toString())
+                            certificateBuf.setLength(0)
+                        }
 
                         // The </Key> tag is our trigger to finalize and store the KeyBox.
                         "Key" -> {
